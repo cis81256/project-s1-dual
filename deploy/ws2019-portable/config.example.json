@@ -1,0 +1,18 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "web_dir": "./web",
+  "db_path": "./data/mil_s1_dual.db",
+  "sync_passphrase": "S1-DUAL-SYNC-2026-DEMO-KEY",
+  "token_secret": "CHANGE-ME-BEFORE-PRODUCTION-DEPLOY",
+  "auth_mode": "local_with_ad_fallback",
+  "ad_config": {
+    "enabled": false,
+    "dc_host": "dc01.army.mil.tw",
+    "port": 636,
+    "use_ldaps": true,
+    "base_dn": "DC=army,DC=mil,DC=tw",
+    "bind_dn": "CN=svc_s1_readonly,OU=ServiceAccounts,DC=army,DC=mil,DC=tw",
+    "account_attr": "sAMAccountName"
+  }
+}

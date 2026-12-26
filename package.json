@@ -1,0 +1,17 @@
+{
+  "name": "project-s1-dual",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:civ": "npm --workspace @s1-dual/civ-web run dev",
+    "dev:mil": "npm --workspace @s1-dual/mil-web run dev",
+    "build:civ": "npm --workspace @s1-dual/civ-web run build",
+    "build:mil": "npm --workspace @s1-dual/mil-web run build",
+    "build": "npm run build:civ && npm run build:mil",
+    "typecheck": "npm --workspace @s1-dual/civ-web run typecheck && npm --workspace @s1-dual/mil-web run typecheck"
+  }
+}

@@ -1,0 +1,60 @@
+name: Deploy Civil Web to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 檢出程式碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安裝相依套件
+        run: npm install
+
+      - name: 僅建置民網硬切割版 (civ-web)
+        run: npm run build:civ
+
+      - name: 靜態驗證民網產物零軍網機敏殘留
+        run: |
+          if grep -rnE "five_level_deputies|battlefield_promotions|趙國強|A101234561" apps/civ-web/dist/; then
+            echo "ERROR: Military data leaked into civ-web!"
+            exit 1
+          fi
+          echo "OK: civ-web dist passed hard-isolation check."
+
+      - name: 設定 GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上傳民網靜態網站產物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/civ-web/dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: 部署民網版至 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,31 @@
+# Dependencies & build
+node_modules/
+dist/
+build/
+.vite/
+*.local
+
+# Python & portable runtime outputs
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+apps/mil-server/data/*.db
+apps/mil-server/data/*.db-wal
+apps/mil-server/data/*.db-shm
+apps/mil-server/backups/
+deploy/output/
+*.zip
+*.exe
+
+# Local sensitive unit templates & briefings (NEVER push to public GitHub)
+*.xlsx
+*.xls
+*.docx
+*.doc
+*.pptx
+*.pdf
+*.s1sync
+.env
+.env.*
+!.env.example

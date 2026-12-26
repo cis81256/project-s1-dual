@@ -1,0 +1,52 @@
+name: Build Windows Server 2019 Mil Portable Package
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-ws2019:
+    runs-on: windows-latest
+    steps:
+      - name: 檢出程式碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Node.js 22 並建置雙網前端
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run build
+
+      - name: 安裝 Python 3.12 與 PyInstaller 封裝獨立免安裝 mil-server.exe
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography pyinstaller
+
+      - name: 執行端對端跨語言資料轉換自動化測試
+        run: python tests/test_dual_sync_e2e.py
+
+      - name: 封裝 mil-server.exe（Windows Server 2019 免安裝單檔執行檔）
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --name mil-server --paths apps/mil-server apps/mil-server/mil_server.py
+          $pkg = "deploy/output/ProjectS1_MilPortable_WS2019"
+          New-Item -ItemType Directory -Force -Path "$pkg/web", "$pkg/data" | Out-Null
+          Copy-Item "dist/mil-server.exe" "$pkg/mil-server.exe" -Force
+          Copy-Item "apps/mil-web/dist/*" "$pkg/web" -Recurse -Force
+          Copy-Item "deploy/ws2019-portable/*" "$pkg" -Force
+          Copy-Item "$pkg/config.example.json" "$pkg/config.json" -Force
+          Compress-Archive -Path "$pkg/*" -DestinationPath "deploy/output/ProjectS1_MilPortable_WS2019.zip" -Force
+
+      - name: 上傳 Windows Server 2019 免安裝一鍵執行包 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectS1-MilPortable-WS2019
+          path: deploy/output/ProjectS1_MilPortable_WS2019.zip
+          retention-days: 90
