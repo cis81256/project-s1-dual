@@ -30,6 +30,9 @@ jobs:
         run: npm install
 
       - name: 僅建置民網硬切割版 (civ-web)
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
         run: npm run build:civ
 
       - name: 靜態驗證民網產物零軍網機敏殘留

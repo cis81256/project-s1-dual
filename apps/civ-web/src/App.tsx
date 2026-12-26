@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
@@ -7,11 +7,14 @@ import {
   ArrowUpFromLine,
   Check,
   CheckCircle2,
+  ClipboardList,
   Copy,
+  Database,
   ExternalLink,
   Flame,
   KeyRound,
   Lock,
+  LogIn,
   LogOut,
   Phone,
   QrCode,
@@ -34,6 +37,7 @@ import {
   type CivSyncedCase,
   type SyncDeltaPacket,
 } from '@s1-dual/shared';
+import { isSupabaseConfigured, supabase } from './supabase';
 
 interface LiveFreezerRecord {
   id: string;
@@ -52,64 +56,28 @@ interface LiveFreezerRecord {
   video_room_url?: string;
 }
 
+interface CivSyncLog {
+  id: number;
+  actor: string;
+  action: string;
+  packet_id: string;
+  detail: string;
+  created_at: string;
+}
+
 interface CivOperator {
+  id: string;
   account: string;
   displayName: string;
-  role: 'coordinator' | 'liaison' | 'driver';
+  role: 'admin' | 'coordinator' | 'driver';
   unitLabel: string;
+  isActive: boolean;
   sessionId: string;
 }
 
 type CivTab = 'facilities' | 'cold_chain' | 'sync' | 'forensics';
 
-const CASES_STORAGE_KEY = 's1_dual_civ_cases_v1';
 const VIDEO_URLS_KEY = 's1_dual_civ_video_urls_v1';
-
-const INITIAL_DEMO_CASES: CivSyncedCase[] = [
-  {
-    sync_uid: 'P-TK1004',
-    case_code: 'M-1226-01',
-    masked_name: '王○強',
-    masked_service_no: 'A12****789',
-    blood_type: 'O+',
-    status: 'deceased',
-    handover_point_code: 'HP-01',
-    handover_point_desc: '桃園區交流道南側二線交接點',
-    piece_count: 1,
-    cold_chain_plate: '',
-    driver_alias: '',
-    cabin_temp_c: '-18.5',
-    handover_signed_at: '',
-    target_facility_id: 'taoyuan-main',
-    target_facility_name: '桃園市政府殯葬管理所－桃園館',
-    freezer_slot_no: '',
-    in_freezer_at: '',
-    liaison_confirmed_by: '',
-    civ_notes: '待二線交接點冷鏈車進場簽收（範例脫敏案件）',
-    updated_at: new Date().toISOString(),
-  },
-];
-
-const DEMO_ROLES: Omit<CivOperator, 'sessionId'>[] = [
-  {
-    account: 'civ_coord01',
-    displayName: '旅部民網協作官',
-    role: 'coordinator',
-    unitLabel: '民網去識別化協作端',
-  },
-  {
-    account: 'liaison_ty01',
-    displayName: '桃園館聯絡小組長',
-    role: 'liaison',
-    unitLabel: '桃園園區進駐聯絡組',
-  },
-  {
-    account: 'driver_a01',
-    displayName: '冷鏈司機-A01',
-    role: 'driver',
-    unitLabel: '合約低溫冷鏈車隊（隔離帳號）',
-  },
-];
 
 function getLightMeta(rate: number) {
   if (rate > 85) {
@@ -163,10 +131,13 @@ function isEmbeddableJitsi(url: string): boolean {
 }
 
 export default function App() {
-  const [operator, setOperator] = useState<CivOperator | null>(() => {
-    const sid = Math.random().toString(16).slice(2, 10).toUpperCase();
-    return { ...DEMO_ROLES[0], sessionId: sid };
-  });
+  const [authLoading, setAuthLoading] = useState(true);
+  const [operator, setOperator] = useState<CivOperator | null>(null);
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState('');
+
   const [activeTab, setActiveTab] = useState<CivTab>('facilities');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -189,32 +160,117 @@ export default function App() {
   const [editingVideoUrl, setEditingVideoUrl] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // 外網去識別化代號點交案件
-  const [cases, setCases] = useState<CivSyncedCase[]>(() => {
-    try {
-      const raw = localStorage.getItem(CASES_STORAGE_KEY);
-      if (raw) return JSON.parse(raw) as CivSyncedCase[];
-    } catch {
-      // ignore
-    }
-    return INITIAL_DEMO_CASES;
-  });
+  // 真實 Supabase 雲端脫敏案件與稽核紀錄
+  const [cases, setCases] = useState<CivSyncedCase[]>([]);
+  const [syncLogs, setSyncLogs] = useState<CivSyncLog[]>([]);
+  const [dbLoading, setDbLoading] = useState(false);
+  const [savingCase, setSavingCase] = useState(false);
   const [editingCase, setEditingCase] = useState<CivSyncedCase | null>(null);
 
-  // 雙網加密差異同步狀態
+  // 雙網加密差異同步
   const [syncKey, setSyncKey] = useState(DEFAULT_DEMO_SYNC_KEY);
   const [importToken, setImportToken] = useState('');
   const [exportToken, setExportToken] = useState('');
   const [exportQrUrl, setExportQrUrl] = useState('');
   const [copiedSync, setCopiedSync] = useState(false);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(CASES_STORAGE_KEY, JSON.stringify(cases));
-    } catch {
-      // ignore
+  const loadOperatorProfile = useCallback(async (userId: string, email: string) => {
+    const sid = Math.random().toString(16).slice(2, 10).toUpperCase();
+    if (!supabase) return;
+    const { data } = await supabase
+      .from('user_profiles')
+      .select('id, email, display_name, title, role, is_active, is_civil_carrier')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (data) {
+      const role: CivOperator['role'] = data.is_civil_carrier
+        ? 'driver'
+        : data.role === 'admin'
+          ? 'admin'
+          : 'coordinator';
+      setOperator({
+        id: data.id,
+        account: data.email || email,
+        displayName: data.display_name || email,
+        role,
+        unitLabel: data.title || (role === 'driver' ? '合約冷鏈車隊（隔離帳號）' : '民網去識別化協作端'),
+        isActive: Boolean(data.is_active),
+        sessionId: sid,
+      });
+      if (role === 'driver') setActiveTab('cold_chain');
+    } else {
+      setOperator({
+        id: userId,
+        account: email,
+        displayName: email,
+        role: 'coordinator',
+        unitLabel: '民網去識別化協作端',
+        isActive: true,
+        sessionId: sid,
+      });
     }
-  }, [cases]);
+  }, []);
+
+  // 初始化檢查 Supabase 真實登入工作階段
+  useEffect(() => {
+    if (!supabase) {
+      setAuthLoading(false);
+      return;
+    }
+    let mounted = true;
+    supabase.auth.getSession().then(async ({ data }) => {
+      if (!mounted) return;
+      if (data.session?.user) {
+        await loadOperatorProfile(data.session.user.id, data.session.user.email || '');
+      }
+      if (mounted) setAuthLoading(false);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange(async (_evt, session) => {
+      if (!mounted) return;
+      if (session?.user) {
+        await loadOperatorProfile(session.user.id, session.user.email || '');
+      } else {
+        setOperator(null);
+        setCases([]);
+        setSyncLogs([]);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [loadOperatorProfile]);
+
+  const loadCloudData = useCallback(async () => {
+    if (!supabase || !operator?.isActive) return;
+    setDbLoading(true);
+    try {
+      const [casesRes, logsRes] = await Promise.all([
+        supabase
+          .from('civ_synced_cases')
+          .select('*')
+          .order('updated_at', { ascending: false }),
+        supabase
+          .from('civ_sync_logs')
+          .select('*')
+          .order('id', { ascending: false })
+          .limit(30),
+      ]);
+      if (casesRes.error) throw casesRes.error;
+      setCases((casesRes.data ?? []) as CivSyncedCase[]);
+      if (!logsRes.error) setSyncLogs((logsRes.data ?? []) as CivSyncLog[]);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: `讀取雲端資料庫失敗：${err instanceof Error ? err.message : '未知錯誤'}`,
+      });
+    } finally {
+      setDbLoading(false);
+    }
+  }, [operator?.isActive]);
 
   const loadFreezerStatus = useCallback(async () => {
     setFreezerLoading(true);
@@ -234,8 +290,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void loadFreezerStatus();
-  }, [loadFreezerStatus]);
+    if (operator?.isActive) {
+      void loadFreezerStatus();
+      void loadCloudData();
+    }
+  }, [operator?.isActive, loadFreezerStatus, loadCloudData]);
+
+  async function handleLogin(e: FormEvent) {
+    e.preventDefault();
+    if (!supabase) {
+      setLoginError('尚未設定 Supabase 連線環境變數，無法執行雲端驗證。');
+      return;
+    }
+    setLoginBusy(true);
+    setLoginError('');
+    try {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: emailInput.trim(),
+        password: passwordInput,
+      });
+      if (error) throw error;
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : '帳號或密碼錯誤');
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleSignOut() {
+    if (supabase) await supabase.auth.signOut();
+    setOperator(null);
+  }
 
   function getVideoUrl(f: LiveFreezerRecord): string {
     return (
@@ -261,54 +346,107 @@ export default function App() {
     setFeedback({ type: 'ok', text: `已儲存「${videoFacility.facility}」專屬視訊連結` });
   }
 
-  function handleSaveCase(updated: CivSyncedCase) {
-    const stamped: CivSyncedCase = { ...updated, updated_at: new Date().toISOString() };
-    setCases((prev) => prev.map((c) => (c.sync_uid === stamped.sync_uid ? stamped : c)));
-    setEditingCase(null);
-    setFeedback({
-      type: 'ok',
-      text: `已更新代號案件「${stamped.case_code}」（${stamped.masked_name}），請至「雙網加密同步」產出回執字串回傳軍網。`,
-    });
-  }
-
-  async function handleImportFromMil() {
+  async function handleSaveCase(updated: CivSyncedCase) {
+    if (!supabase || !operator) return;
+    setSavingCase(true);
     setFeedback(null);
     try {
-      const packet = await decryptSyncPacket(importToken, syncKey);
-      let mergedCount = 0;
-      setCases((prev) => {
-        const map = new Map(prev.map((c) => [c.sync_uid, c]));
-        for (const incoming of packet.cases) {
-          const old = map.get(incoming.sync_uid);
-          map.set(incoming.sync_uid, {
-            ...(old ?? incoming),
-            ...incoming,
-            // 若外網已經填報入櫃資料而內網尚未回寫，避免被空白蓋掉
-            cold_chain_plate: incoming.cold_chain_plate || old?.cold_chain_plate || '',
-            driver_alias: incoming.driver_alias || old?.driver_alias || '',
-            cabin_temp_c: incoming.cabin_temp_c || old?.cabin_temp_c || '-18.5',
-            handover_signed_at: incoming.handover_signed_at || old?.handover_signed_at || '',
-            freezer_slot_no: incoming.freezer_slot_no || old?.freezer_slot_no || '',
-            in_freezer_at: incoming.in_freezer_at || old?.in_freezer_at || '',
-          });
-          mergedCount++;
-        }
-        return Array.from(map.values());
+      const now = new Date().toISOString();
+      const row = {
+        ...updated,
+        updated_by: `${operator.displayName} (${operator.account})`,
+        updated_at: now,
+      };
+      const { error } = await supabase
+        .from('civ_synced_cases')
+        .upsert(row, { onConflict: 'sync_uid' });
+      if (error) throw error;
+
+      await supabase.from('civ_sync_logs').insert({
+        actor: `${operator.displayName} (${operator.account})`,
+        action: '更新冷鏈入櫃回執',
+        packet_id: updated.case_code,
+        detail: `冷鏈車:${updated.cold_chain_plate || '—'} / 溫度:${updated.cabin_temp_c || '—'}°C / 冰櫃:${updated.freezer_slot_no || '—'}`,
       });
-      setImportToken('');
+
+      setEditingCase(null);
       setFeedback({
         type: 'ok',
-        text: `✅ 成功解密並匯入軍網封包 ${packet.packet_id}（共 ${mergedCount} 筆脫敏協作個案；全程無明文姓名／身分證）。`,
+        text: `✅ 已即時寫入 Supabase 雲端資料庫：代號案件「${updated.case_code}」（${updated.masked_name}）已更新。`,
       });
+      await loadCloudData();
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : '同步碼解密失敗',
+        text: `寫入雲端資料庫失敗：${err instanceof Error ? err.message : '未知錯誤'}`,
+      });
+    } finally {
+      setSavingCase(false);
+    }
+  }
+
+  async function handleImportFromMil() {
+    if (!supabase || !operator) return;
+    setFeedback(null);
+    try {
+      const packet = await decryptSyncPacket(importToken, syncKey);
+      const existingMap = new Map(cases.map((c) => [c.sync_uid, c]));
+      const now = new Date().toISOString();
+      const rows = packet.cases.map((incoming) => {
+        const old = existingMap.get(incoming.sync_uid);
+        return {
+          sync_uid: incoming.sync_uid,
+          case_code: incoming.case_code,
+          masked_name: incoming.masked_name,
+          masked_service_no: incoming.masked_service_no,
+          blood_type: incoming.blood_type,
+          status: incoming.status,
+          handover_point_code: incoming.handover_point_code,
+          handover_point_desc: incoming.handover_point_desc,
+          piece_count: incoming.piece_count || 1,
+          cold_chain_plate: incoming.cold_chain_plate || old?.cold_chain_plate || '',
+          driver_alias: incoming.driver_alias || old?.driver_alias || '',
+          cabin_temp_c: incoming.cabin_temp_c || old?.cabin_temp_c || '-18.5',
+          handover_signed_at: incoming.handover_signed_at || old?.handover_signed_at || '',
+          target_facility_id: incoming.target_facility_id || old?.target_facility_id || '',
+          target_facility_name: incoming.target_facility_name || old?.target_facility_name || '',
+          freezer_slot_no: incoming.freezer_slot_no || old?.freezer_slot_no || '',
+          in_freezer_at: incoming.in_freezer_at || old?.in_freezer_at || '',
+          liaison_confirmed_by: incoming.liaison_confirmed_by || old?.liaison_confirmed_by || '',
+          civ_notes: incoming.civ_notes || old?.civ_notes || '',
+          updated_by: `${operator.displayName} (同步匯入)`,
+          updated_at: now,
+        };
+      });
+
+      const { error } = await supabase
+        .from('civ_synced_cases')
+        .upsert(rows, { onConflict: 'sync_uid' });
+      if (error) throw error;
+
+      await supabase.from('civ_sync_logs').insert({
+        actor: `${operator.displayName} (${operator.account})`,
+        action: '匯入軍網加密同步碼',
+        packet_id: packet.packet_id,
+        detail: `成功解密並同步 ${rows.length} 筆脫敏協作個案至雲端資料庫`,
+      });
+
+      setImportToken('');
+      setFeedback({
+        type: 'ok',
+        text: `✅ 已驗證 AES-256 簽章並將軍網封包 ${packet.packet_id}（${rows.length} 筆脫敏個案）寫入 Supabase 雲端資料庫！`,
+      });
+      await loadCloudData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '同步碼解密或寫入失敗',
       });
     }
   }
 
   async function handleExportReturnToMil() {
+    if (!operator) return;
     setFeedback(null);
     try {
       const packet: SyncDeltaPacket = {
@@ -316,7 +454,7 @@ export default function App() {
         direction: 'civ_to_mil',
         packet_id: `CIV-${Math.random().toString(16).slice(2, 10).toUpperCase()}`,
         exported_at: new Date().toISOString(),
-        exported_by: operator?.displayName || '民網協作端',
+        exported_by: `${operator.displayName} (${operator.account})`,
         cases,
       };
       const token = await encryptSyncPacket(packet, syncKey);
@@ -327,9 +465,18 @@ export default function App() {
       } else {
         setExportQrUrl('');
       }
+      if (supabase) {
+        await supabase.from('civ_sync_logs').insert({
+          actor: `${operator.displayName} (${operator.account})`,
+          action: '產生回執加密同步碼',
+          packet_id: packet.packet_id,
+          detail: `打包 ${cases.length} 筆冷鏈入櫃回執供軍網內網白名單回寫`,
+        });
+        await loadCloudData();
+      }
       setFeedback({
         type: 'ok',
-        text: `已產生外網回執 AES-256 加密差異同步碼（封包 ${packet.packet_id}，含 ${cases.length} 筆案件），可複製字串或掃描 QR 回傳軍網結案。`,
+        text: `已產生外網回執 AES-256 加密同步碼（封包 ${packet.packet_id}，含 ${cases.length} 筆雲端案件）。`,
       });
     } catch (err) {
       setFeedback({
@@ -346,40 +493,112 @@ export default function App() {
     return { total, available, cremators };
   }, [freezers]);
 
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-sm text-slate-400">
+        正在驗證 Supabase 雲端工作階段...
+      </div>
+    );
+  }
+
   if (!operator) {
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
-        <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5 shadow-2xl">
+        <form
+          onSubmit={(e) => void handleLogin(e)}
+          className="w-full max-w-md rounded-2xl bg-slate-900 border border-emerald-500/30 p-6 space-y-5 shadow-2xl"
+        >
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400">
+            <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
               <Shield className="w-6 h-6" />
             </div>
             <div>
-              <h1 className="text-lg font-bold text-white">勤務支援管理系統（民網版）</h1>
-              <p className="text-xs text-emerald-300">去識別化硬切割協作端 · 嚴禁輸入真實個資與番號</p>
+              <h1 className="text-lg font-bold text-white">勤務支援管理系統（民網外網版）</h1>
+              <p className="text-xs text-emerald-300">
+                Supabase 真實雲端驗證 · 硬切割零機敏協作端
+              </p>
             </div>
           </div>
 
-          <div className="space-y-2.5">
-            <div className="text-xs font-semibold text-slate-400">選擇民網協作身分登入：</div>
-            {DEMO_ROLES.map((r) => (
-              <button
-                key={r.account}
-                type="button"
-                onClick={() => {
-                  const sid = Math.random().toString(16).slice(2, 10).toUpperCase();
-                  setOperator({ ...r, sessionId: sid });
-                  setActiveTab(r.role === 'driver' ? 'cold_chain' : 'facilities');
-                }}
-                className="w-full text-left p-3.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/50 transition"
-              >
-                <div className="text-sm font-bold text-white">{r.displayName}</div>
-                <div className="text-xs text-slate-400 mt-0.5">
-                  {r.unitLabel} · 帳號 <span className="font-mono text-emerald-300">{r.account}</span>
-                </div>
-              </button>
-            ))}
+          {!isSupabaseConfigured && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200">
+              偵測到尚未注入 Supabase 環境變數（VITE_SUPABASE_URL / ANON_KEY）。
+            </div>
+          )}
+
+          {loginError && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{loginError}</span>
+            </div>
+          )}
+
+          <div className="space-y-3 text-xs">
+            <div>
+              <label className="block text-slate-400 mb-1">電子郵件帳號（沿用系統 Supabase 帳號）</label>
+              <input
+                type="email"
+                required
+                autoComplete="email"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="例如：cis81256@gmail.com"
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">登入密碼</label>
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="請輸入密碼"
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
           </div>
+
+          <button
+            type="submit"
+            disabled={loginBusy || !isSupabaseConfigured}
+            className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold transition"
+          >
+            <LogIn className="w-4 h-4" />
+            {loginBusy ? '驗證登入中...' : '登入民網去識別化協作系統'}
+          </button>
+
+          <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 text-[11px] text-slate-400 space-y-1">
+            <div className="text-emerald-300 font-semibold flex items-center gap-1.5">
+              <Database className="w-3.5 h-3.5" />
+              真實資料庫保護（RLS 隔離）
+            </div>
+            <div>
+              本端僅存取去識別化資料表 <code className="text-slate-300">civ_synced_cases</code>，全程嚴禁存放明文姓名、身分證與部隊戰力編現；登入後全面啟用雙層防截圖浮水印。
+            </div>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  if (!operator.isActive) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-2xl bg-slate-900 border border-amber-500/40 p-6 text-center space-y-4">
+          <AlertTriangle className="w-10 h-10 text-amber-400 mx-auto" />
+          <h2 className="text-base font-bold text-white">帳號尚待管理員審核開通</h2>
+          <p className="text-xs text-slate-400">
+            您的帳號 <span className="font-mono text-white">{operator.account}</span> 目前為停用或待審狀態，請聯繫旅人事科管理員啟用後再登入。
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-white font-semibold"
+          >
+            返回登入頁
+          </button>
         </div>
       </div>
     );
@@ -389,7 +608,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 relative">
-      {/* 雙層防截圖外流浮水印（可視淡浮水印防刪 + 不可視 AI-WM 微點陣） */}
+      {/* 全站雙層防截圖外流浮水印（可視防刪 + 不可視 AI-WM + 全站複製零寬字元隱寫） */}
       <DualWatermarkLayer
         zoneLabel="民網去識別化"
         account={operator.account}
@@ -406,40 +625,39 @@ export default function App() {
               <Shield className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-base font-bold text-white">勤務支援管理系統</span>
                 <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/45 text-[11px] font-bold text-emerald-300">
-                  民網外網版 v1.0.0
+                  民網外網版 v1.1.0
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/35 text-[11px] font-semibold text-sky-300">
+                  <Database className="w-3 h-3" />
+                  Supabase 雲端同步
                 </span>
               </div>
               <div className="text-[11px] text-slate-400">
-                硬切割零機敏架構 · 雙層浮水印防護啟用中 · 操作者：{operator.displayName}（{operator.account}）
+                真實帳號驗證 · {operator.displayName}（{operator.account}）· {operator.unitLabel}
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={operator.account}
-              onChange={(e) => {
-                const found = DEMO_ROLES.find((r) => r.account === e.target.value);
-                if (found) {
-                  setOperator({ ...found, sessionId: Math.random().toString(16).slice(2, 10).toUpperCase() });
-                  if (found.role === 'driver') setActiveTab('cold_chain');
-                }
-              }}
-              className="rounded-xl bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white"
-            >
-              {DEMO_ROLES.map((r) => (
-                <option key={r.account} value={r.account}>
-                  切換身分：{r.displayName}
-                </option>
-              ))}
-            </select>
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setOperator(null)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+              disabled={dbLoading}
+              onClick={() => {
+                void loadCloudData();
+                void loadFreezerStatus();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${dbLoading ? 'animate-spin' : ''}`} />
+              同步雲端
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600/90 text-xs text-slate-200 hover:text-white transition"
             >
               <LogOut className="w-3.5 h-3.5" />
               登出
@@ -474,7 +692,7 @@ export default function App() {
             }`}
           >
             <Truck className="w-4 h-4" />
-            代號化冷鏈點交（{cases.length}）
+            雲端代號冷鏈點交（{cases.length}）
           </button>
 
           {!isDriverOnly && (
@@ -515,11 +733,11 @@ export default function App() {
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
             <span>
-              <strong>民網去識別化隔離區：</strong>本版完全不含部隊編制、年籍冊、裝備與明文姓名；所有案件皆已遮蔽姓名中間字與身分證中間四碼。
+              <strong>民網去識別化隔離區（真實雲端資料庫）：</strong>僅存遮蔽後之協作個案，嚴禁存放明文姓名、身分證與部隊編制。
             </span>
           </div>
           <span className="font-mono text-[11px] text-emerald-300/80">
-            {embedZeroWidthTag('防複製隱寫追蹤已啟用', `CIV|${operator.account}|${operator.sessionId}`)}
+            {embedZeroWidthTag('全站防複製隱寫追蹤已啟用', `CIV|${operator.account}|${operator.sessionId}`)}
           </span>
         </div>
 
@@ -673,14 +891,14 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== 分頁 2：代號化冷鏈點交 ==================== */}
+        {/* ==================== 分頁 2：雲端代號冷鏈點交 ==================== */}
         {activeTab === 'cold_chain' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-lg font-bold text-white">代號化冷鏈接駁與入櫃點交清單</h2>
+                <h2 className="text-lg font-bold text-white">雲端代號化冷鏈接駁與入櫃點交清單</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  僅呈現已脫敏之案件代號與遮蔽識別資訊；填報冷鏈車溫控與入櫃編號後，請至「雙網加密同步」產出加密回執字串回傳軍網結案。
+                  直接與 Supabase 雲端資料表 <code className="text-emerald-300">civ_synced_cases</code> 即時同步；填報入櫃後請至「雙網加密同步」產出回執碼回傳軍網結案。
                 </p>
               </div>
               {!isDriverOnly && (
@@ -695,77 +913,83 @@ export default function App() {
               )}
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {cases.map((c) => {
-                const tempNum = Number(c.cabin_temp_c);
-                const tempAlarm = c.cabin_temp_c !== '' && Number.isFinite(tempNum) && tempNum > -10;
-                const isDone = Boolean(c.in_freezer_at);
-                return (
-                  <div
-                    key={c.sync_uid}
-                    className={`rounded-2xl bg-slate-900 border p-5 space-y-3 ${
-                      isDone ? 'border-emerald-500/45' : 'border-slate-800'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/15 border border-sky-500/40 font-mono text-sm font-bold text-sky-300">
-                            {c.case_code}
-                          </span>
-                          <span className="text-base font-bold text-white">{c.masked_name}</span>
-                          <span className="font-mono text-xs text-slate-400">{c.masked_service_no}</span>
+            {cases.length === 0 ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-8 text-center text-sm text-slate-400">
+                {dbLoading ? '正在從 Supabase 雲端資料庫載入案件...' : '目前雲端尚無待協作之脫敏案件，請由軍網匯入同步碼。'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {cases.map((c) => {
+                  const tempNum = Number(c.cabin_temp_c);
+                  const tempAlarm = c.cabin_temp_c !== '' && Number.isFinite(tempNum) && tempNum > -10;
+                  const isDone = Boolean(c.in_freezer_at);
+                  return (
+                    <div
+                      key={c.sync_uid}
+                      className={`rounded-2xl bg-slate-900 border p-5 space-y-3 ${
+                        isDone ? 'border-emerald-500/45' : 'border-slate-800'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/15 border border-sky-500/40 font-mono text-sm font-bold text-sky-300">
+                              {c.case_code}
+                            </span>
+                            <span className="text-base font-bold text-white">{c.masked_name}</span>
+                            <span className="font-mono text-xs text-slate-400">{c.masked_service_no}</span>
+                          </div>
+                          <div className="text-xs text-slate-400 mt-1">
+                            唯一對應碼 <code className="text-slate-300">{c.sync_uid}</code> · 血型 {c.blood_type} · 件數 {c.piece_count} 件
+                          </div>
                         </div>
-                        <div className="text-xs text-slate-400 mt-1">
-                          唯一對應碼 <code className="text-slate-300">{c.sync_uid}</code> · 血型 {c.blood_type} · 件數 {c.piece_count} 件
-                        </div>
-                      </div>
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${
-                          isDone
-                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                            : c.handover_signed_at
-                              ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
-                              : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                        }`}
-                      >
-                        {isDone ? '已入櫃簽收' : c.handover_signed_at ? '冷鏈後送中' : '待二線點交'}
-                      </span>
-                    </div>
-
-                    <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 text-xs space-y-1.5">
-                      <div className="text-slate-300">
-                        <strong className="text-white">二線交接點：</strong>
-                        <span className="font-mono text-amber-300">{c.handover_point_code}</span> — {c.handover_point_desc || '依任務指示'}
-                      </div>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-300">
-                        <span>冷鏈車牌：<strong className="font-mono text-white">{c.cold_chain_plate || '待派車'}</strong></span>
-                        <span>司機代稱：<strong className="text-white">{c.driver_alias || '—'}</strong></span>
-                        <span className={tempAlarm ? 'text-rose-300 font-bold' : ''}>
-                          車廂溫度：{c.cabin_temp_c ? `${c.cabin_temp_c}°C` : '—'} {tempAlarm ? '⚠ 升溫警示' : ''}
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${
+                            isDone
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                              : c.handover_signed_at
+                                ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          }`}
+                        >
+                          {isDone ? '已入櫃簽收' : c.handover_signed_at ? '冷鏈後送中' : '待二線點交'}
                         </span>
                       </div>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-300">
-                        <span>分流園區：<strong className="text-emerald-300">{c.target_facility_name || '未指定'}</strong></span>
-                        <span>冰櫃號：<strong className="font-mono text-white">{c.freezer_slot_no || '—'}</strong></span>
-                        <span>入櫃時間：{formatTwTime(c.in_freezer_at)}</span>
+
+                      <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 text-xs space-y-1.5">
+                        <div className="text-slate-300">
+                          <strong className="text-white">二線交接點：</strong>
+                          <span className="font-mono text-amber-300">{c.handover_point_code}</span> — {c.handover_point_desc || '依任務指示'}
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-300">
+                          <span>冷鏈車牌：<strong className="font-mono text-white">{c.cold_chain_plate || '待派車'}</strong></span>
+                          <span>司機代稱：<strong className="text-white">{c.driver_alias || '—'}</strong></span>
+                          <span className={tempAlarm ? 'text-rose-300 font-bold' : ''}>
+                            車廂溫度：{c.cabin_temp_c ? `${c.cabin_temp_c}°C` : '—'} {tempAlarm ? '⚠ 升溫警示' : ''}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-300">
+                          <span>分流園區：<strong className="text-emerald-300">{c.target_facility_name || '未指定'}</strong></span>
+                          <span>冰櫃號：<strong className="font-mono text-white">{c.freezer_slot_no || '—'}</strong></span>
+                          <span>入櫃時間：{formatTwTime(c.in_freezer_at)}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setEditingCase({ ...c })}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                        >
+                          <Truck className="w-3.5 h-3.5" />
+                          填報冷鏈簽收／入櫃回執（寫入雲端）
+                        </button>
                       </div>
                     </div>
-
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => setEditingCase({ ...c })}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
-                      >
-                        <Truck className="w-3.5 h-3.5" />
-                        填報冷鏈簽收／入櫃回執
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -791,15 +1015,11 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* 匯入軍網同步碼 */}
               <div className="rounded-2xl bg-slate-900 border border-sky-500/35 p-5 space-y-3">
                 <h3 className="text-base font-bold text-sky-300 flex items-center gap-2">
                   <ArrowDownToLine className="w-4 h-4" />
-                  ① 匯入「軍網 ➔ 民網」加密差異同步碼
+                  ① 匯入「軍網 ➔ 民網」加密差異同步碼（寫入雲端）
                 </h3>
-                <p className="text-xs text-slate-400">
-                  將軍網版產出之 <code className="text-sky-300">S1SYNC:v1:...</code> 字串貼於下方，系統自動解密並僅載入已遮蔽姓名／身分證之協作個案。
-                </p>
                 <textarea
                   rows={5}
                   value={importToken}
@@ -814,19 +1034,15 @@ export default function App() {
                   className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-semibold"
                 >
                   <ArrowDownToLine className="w-4 h-4" />
-                  驗證簽章並解密匯入外網清單
+                  驗證簽章並寫入 Supabase 雲端資料庫
                 </button>
               </div>
 
-              {/* 匯出回執給軍網 */}
               <div className="rounded-2xl bg-slate-900 border border-emerald-500/35 p-5 space-y-3">
                 <h3 className="text-base font-bold text-emerald-300 flex items-center gap-2">
                   <ArrowUpFromLine className="w-4 h-4" />
                   ② 產生「民網 ➔ 軍網」回執加密同步碼與 QR
                 </h3>
-                <p className="text-xs text-slate-400">
-                  將外網填報之冷鏈簽收、溫控與殯儀館入櫃編號打包加密；回傳軍網時系統強制執行白名單合併，絕不覆蓋內網真實姓名與身分證。
-                </p>
                 <button
                   type="button"
                   onClick={() => void handleExportReturnToMil()}
@@ -870,6 +1086,30 @@ export default function App() {
                 )}
               </div>
             </div>
+
+            {/* 雲端同步稽核紀錄 */}
+            {syncLogs.length > 0 && (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-2 text-xs">
+                <div className="font-bold text-white flex items-center gap-1.5">
+                  <ClipboardList className="w-4 h-4 text-sky-400" />
+                  雲端同步與點交稽核紀錄（最新 30 筆）
+                </div>
+                <div className="max-h-48 overflow-y-auto divide-y divide-slate-800">
+                  {syncLogs.map((l) => (
+                    <div key={l.id} className="py-1.5 flex flex-wrap justify-between gap-2">
+                      <div>
+                        <span className="text-sky-300 font-semibold">{l.action}</span> ·{' '}
+                        <span className="font-mono text-amber-300">{l.packet_id}</span> ·{' '}
+                        <span className="text-slate-300">{l.detail}</span>
+                      </div>
+                      <span className="text-slate-500 font-mono text-[11px]">
+                        {l.actor} · {formatTwTime(l.created_at)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -886,14 +1126,14 @@ export default function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleSaveCase(editingCase);
+              void handleSaveCase(editingCase);
             }}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-700 overflow-hidden shadow-2xl"
           >
             <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
               <div className="font-bold text-white text-sm">
-                更新冷鏈點交回執：{editingCase.case_code}（{editingCase.masked_name}）
+                更新雲端點交回執：{editingCase.case_code}（{editingCase.masked_name}）
               </div>
               <button type="button" onClick={() => setEditingCase(null)} className="text-slate-400 hover:text-white">
                 <X className="w-5 h-5" />
@@ -1001,10 +1241,11 @@ export default function App() {
               </button>
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                disabled={savingCase}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold"
               >
                 <Save className="w-3.5 h-3.5" />
-                儲存點交回執
+                {savingCase ? '寫入雲端中...' : '儲存並同步雲端'}
               </button>
             </div>
           </form>
