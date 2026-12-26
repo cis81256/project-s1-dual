@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { extractZeroWidthTag } from './cryptoSync';
+import { embedZeroWidthTag, extractZeroWidthTag } from './cryptoSync';
 
 export interface DualWatermarkProps {
   zoneLabel: '軍網機敏' | '民網去識別化';
@@ -125,6 +125,28 @@ export function DualWatermarkLayer({
     );
     return { visible, invisible };
   }, [zoneLabel, account, displayName, unitLabel, stamp, sessionId, forensicCode]);
+
+  // 全站複製事件攔截：複製頁面任意文字自動嵌入不可見零寬字元隱寫（排除輸入框與加密同步碼）
+  useEffect(() => {
+    const handleCopy = (e: ClipboardEvent) => {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const selected = window.getSelection()?.toString() ?? '';
+      if (!selected.trim()) return;
+      if (
+        selected.trim().startsWith('S1SYNC:') ||
+        selected.trim().startsWith('S1ID:') ||
+        (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA'))
+      ) {
+        return;
+      }
+      if (!e.clipboardData) return;
+      const forensicTag = `${zoneLabel}|${account}|${displayName}|SID:${sessionId.slice(0, 8)}|${stamp}`;
+      e.clipboardData.setData('text/plain', embedZeroWidthTag(selected, forensicTag));
+      e.preventDefault();
+    };
+    document.addEventListener('copy', handleCopy);
+    return () => document.removeEventListener('copy', handleCopy);
+  }, [zoneLabel, account, displayName, sessionId, stamp]);
 
   // MutationObserver 防 F12 刪除／隱藏浮水印節點保護
   useEffect(() => {
