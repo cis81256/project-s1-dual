@@ -41,6 +41,8 @@ jobs:
           $pkg = "deploy/output/ProjectS1_MilPortable_WS2019"
           New-Item -ItemType Directory -Force -Path "$pkg/web", "$pkg/data" | Out-Null
           Copy-Item "dist/mil-server.exe" "$pkg/mil-server.exe" -Force
+          Copy-Item "apps/mil-server/mil_server.py" "$pkg/mil_server.py" -Force
+          Copy-Item "apps/mil-server/crypto_sync.py" "$pkg/crypto_sync.py" -Force
           Copy-Item "apps/mil-web/dist/*" "$pkg/web" -Recurse -Force
           Copy-Item "deploy/ws2019-portable/*" "$pkg" -Force
           Copy-Item "$pkg/config.example.json" "$pkg/config.json" -Force
